@@ -154,7 +154,7 @@ public static class CardTerminal
         await stream.WriteAsync(request, ct);
         await stream.FlushAsync(ct);
 
-        return await ReadFrameAsync(stream, null, ct);
+        return await ReadAnswerAsync(stream, null, ct);
     }
 
     private static async Task<byte[]> ExchangeSerialAsync(CardTerminalSettings terminal, byte[] request, CancellationToken ct)
@@ -183,7 +183,7 @@ public static class CardTerminal
 
         try
         {
-            return await ReadFrameAsync(stream, port, ct);
+            return await ReadAnswerAsync(stream, port, ct);
         }
         catch (Exception) when (ct.IsCancellationRequested)
         {
@@ -191,101 +191,110 @@ public static class CardTerminal
         }
     }
 
+    /// <summary>How long the line may stay quiet, once the reader has started answering, before
+    /// what arrived is taken as the whole answer.</summary>
+    private static readonly TimeSpan AnswerQuiet = TimeSpan.FromSeconds(1);
+
     /// <summary>
-    /// Read one answer: four length digits, that many bytes, two CRC bytes. If the first four
-    /// bytes are not digits the reader is speaking something else; whatever arrives until the
-    /// line goes quiet is returned so it can at least be logged.
+    /// Read the reader's answer the way the reference client does: whatever it sends, parsed by
+    /// its real size. The four digits in front are only a hint of when it is complete; a reader
+    /// whose count is off, or that hangs up straight after answering, still has its answer
+    /// read. The wait for the first byte is the long one (the customer at the reader); after
+    /// that the answer ends at its declared size, when the reader hangs up, or after a second
+    /// of quiet.
     /// </summary>
     /// <param name="serial">The COM port behind <paramref name="stream"/>, if it is one.</param>
-    private static async Task<byte[]> ReadFrameAsync(Stream stream, SerialPort? serial, CancellationToken ct)
+    private static async Task<byte[]> ReadAnswerAsync(Stream stream, SerialPort? serial, CancellationToken ct)
     {
-        var header = await ReadExactlyAsync(stream, 4, ct);
-        var headerText = Encoding.ASCII.GetString(header);
-
-        if (!int.TryParse(headerText, out var length) || headerText.Any(c => !char.IsAsciiDigit(c)))
-        {
-            var quiet = TimeSpan.FromMilliseconds(500);
-            var rest = serial is null
-                ? await ReadUntilQuietAsync(stream, quiet, ct)
-                : await ReadSerialUntilQuietAsync(serial, quiet, ct);
-            return header.Concat(rest).ToArray();
-        }
-
-        var body = await ReadExactlyAsync(stream, length + 2, ct);
-        return header.Concat(body).ToArray();
-    }
-
-    private static async Task<byte[]> ReadExactlyAsync(Stream stream, int count, CancellationToken ct)
-    {
-        var buffer = new byte[count];
-        var read = 0;
-
-        while (read < count)
-        {
-            var n = await stream.ReadAsync(buffer.AsMemory(read, count - read), ct);
-            if (n == 0)
-                throw new IOException("The card reader closed the connection before answering.");
-            read += n;
-        }
-
-        return buffer;
-    }
-
-    private static async Task<byte[]> ReadUntilQuietAsync(Stream stream, TimeSpan quiet, CancellationToken ct)
-    {
+        var started = DateTime.UtcNow;
         var collected = new List<byte>();
-        var buffer = new byte[512];
+        var buffer = new byte[1024];
 
-        while (true)
+        int first;
+        try
         {
-            using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            idle.CancelAfter(quiet);
+            first = await stream.ReadAsync(buffer, ct);
+        }
+        catch (IOException) when (serial is null && !ct.IsCancellationRequested)
+        {
+            first = 0; // reset rather than closed: the same thing to the cashier
+        }
 
-            int n;
-            try
-            {
-                n = await stream.ReadAsync(buffer, idle.Token);
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                return collected.ToArray();
-            }
+        if (first == 0)
+            throw new IOException(
+                $"The card reader hung up without answering, {(DateTime.UtcNow - started).TotalSeconds:0}s after the amount was sent. " +
+                "Check the reader's slip: if it printed a successful payment, record it by hand.");
+        collected.AddRange(buffer.AsSpan(0, first).ToArray());
 
-            if (n == 0)
-                return collected.ToArray();
+        while (!Complete(collected))
+        {
+            var more = serial is null
+                ? await ReadMoreAsync(stream, buffer, ct)
+                : await ReadSerialMoreAsync(serial, ct);
+            if (more.Length == 0)
+                break;
+            collected.AddRange(more);
+        }
 
-            collected.AddRange(buffer.AsSpan(0, n).ToArray());
+        return collected.ToArray();
+    }
+
+    /// <summary>The declared size has arrived: four ASCII digits, that many bytes, two CRC bytes.</summary>
+    private static bool Complete(List<byte> received)
+    {
+        if (received.Count < 4)
+            return false;
+
+        var header = Encoding.ASCII.GetString(received.GetRange(0, 4).ToArray());
+        return header.All(char.IsAsciiDigit) && received.Count >= 4 + int.Parse(header) + 2;
+    }
+
+    /// <summary>The next bytes off a TCP stream, or none once it is closed or quiet.</summary>
+    private static async Task<byte[]> ReadMoreAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    {
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        idle.CancelAfter(AnswerQuiet);
+
+        try
+        {
+            var n = await stream.ReadAsync(buffer, idle.Token);
+            return buffer.AsSpan(0, n).ToArray();
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return Array.Empty<byte>();
+        }
+        catch (IOException)
+        {
+            // Hung up mid-answer: what arrived is what there is.
+            return Array.Empty<byte>();
         }
     }
 
     /// <summary>
-    /// The same quiet-line read for a COM port. A pending read on a serial stream ignores
-    /// cancellation on Windows, so instead of reading and waiting to be interrupted, this only
-    /// reads what <see cref="SerialPort.BytesToRead"/> says has already arrived.
+    /// The same for a COM port. A pending read on a serial stream ignores cancellation on
+    /// Windows, so this only takes what <see cref="SerialPort.BytesToRead"/> says has arrived.
     /// </summary>
-    private static async Task<byte[]> ReadSerialUntilQuietAsync(SerialPort port, TimeSpan quiet, CancellationToken ct)
+    private static async Task<byte[]> ReadSerialMoreAsync(SerialPort port, CancellationToken ct)
     {
-        var collected = new List<byte>();
-        var lastByteAt = DateTime.UtcNow;
+        var quietSince = DateTime.UtcNow;
 
-        while (DateTime.UtcNow - lastByteAt < quiet)
+        while (DateTime.UtcNow - quietSince < AnswerQuiet)
         {
             ct.ThrowIfCancellationRequested();
 
-            var available = port.BytesToRead;
+            var available = port.IsOpen ? port.BytesToRead : 0;
             if (available > 0)
             {
                 var buffer = new byte[available];
                 var n = port.Read(buffer, 0, available);
-                collected.AddRange(buffer.AsSpan(0, n).ToArray());
-                lastByteAt = DateTime.UtcNow;
-                continue;
+                return buffer.AsSpan(0, n).ToArray();
             }
 
             await Task.Delay(50, ct);
         }
 
-        return collected.ToArray();
+        return Array.Empty<byte>();
     }
 
     private static CardChargeResult Failed(string error) =>

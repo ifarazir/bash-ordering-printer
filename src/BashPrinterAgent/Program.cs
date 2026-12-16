@@ -248,7 +248,9 @@ public static class Program
             _ => $"Card payment #{payment.Id} {result.Outcome.ToString().ToLowerInvariant()}: {result.Error}",
         });
 
-        if (result.RawResponse is not null && result.Outcome != CardChargeOutcome.Approved)
+        // Every answer, approved ones too: Behpardakht does not publish the protocol, so these
+        // lines are how a reader that answers differently gets understood.
+        if (result.RawResponse is not null)
             Log($"  reader answered: {result.RawResponse}");
 
         // An approved charge that never reaches the panel leaves a customer who has paid and a
