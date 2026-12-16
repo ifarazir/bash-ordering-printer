@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>BashPrinterAgent</AssemblyName>
     <RootNamespace>BashPrinterAgent</RootNamespace>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <InvariantGlobalization>true</InvariantGlobalization>
     <!-- One .exe on a shop PC with nothing installed on it. -->
     <PublishSingleFile>true</PublishSingleFile>
@@ -21,6 +21,8 @@
 
   <ItemGroup>
     <PackageReference Include="System.Drawing.Common" Version="8.0.7" />
+    <!-- USB card readers show up as a COM port. -->
+    <PackageReference Include="System.IO.Ports" Version="8.0.0" />
   </ItemGroup>
 
   <ItemGroup>

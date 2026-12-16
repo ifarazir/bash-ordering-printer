@@ -1,9 +1,15 @@
 using System.Reflection;
+using BashPrinterAgent.CardTerminals;
 
 namespace BashPrinterAgent;
 
 public static class Program
 {
+    /// <summary>
+    /// How many card readers the panel assigned to this PC, from the last heartbeat. The card
+    /// loop only polls while this is above zero, so a PC with only printers sends nothing extra.
+    /// </summary>
+    private static volatile int _cardTerminalCount;
     public static string Version =>
         Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
 
@@ -24,6 +30,24 @@ public static class Program
 
             return 0;
         }
+
+        if (args.Contains("--list-ports"))
+        {
+            var ports = CardTerminal.SerialPorts();
+            if (ports.Count == 0)
+                Console.WriteLine("No COM ports. A USB card reader needs its driver installed to show up here.");
+            foreach (var name in ports)
+                Console.WriteLine(name);
+
+            return 0;
+        }
+
+        if (args.Contains("--self-test"))
+            return SelfTest();
+
+        var testCard = Array.IndexOf(args, "--test-card");
+        if (testCard >= 0)
+            return await TestCardAsync(args.Skip(testCard + 1).ToArray());
 
         AgentConfig config;
         try
@@ -49,7 +73,12 @@ public static class Program
         Log("Ctrl+C to stop.");
 
         using var api = new ApiClient(config);
-        await RunAsync(api, config, cancellation.Token);
+
+        // Two loops, not one: a card payment waits up to a couple of minutes for the customer,
+        // and the kitchen ticket for the next order must not wait behind it.
+        await Task.WhenAll(
+            RunAsync(api, config, cancellation.Token),
+            RunCardPaymentsAsync(api, config, cancellation.Token));
 
         Log("Stopped.");
         return 0;
@@ -65,10 +94,13 @@ public static class Program
             try
             {
                 var printers = ReceiptPrinter.InstalledPrinters();
-                var beat = await api.HeartbeatAsync(printers, ct);
+                var beat = await api.HeartbeatAsync(printers, CardTerminal.SerialPorts(), ct);
 
                 if (beat is not null && beat.PollIntervalMs >= 500)
                     pollInterval = beat.PollIntervalMs;
+
+                var terminals = beat?.CardTerminals ?? new List<CardTerminalSettings>();
+                _cardTerminalCount = terminals.Count;
 
                 // Only speak when something changes. A line every three seconds turns the
                 // window into noise nobody reads, which is where real errors go to hide.
@@ -78,6 +110,10 @@ public static class Program
                 var state = selected.Count == 0
                     ? "connected — no printer on this PC is assigned in the panel yet"
                     : $"connected — printing to {string.Join(", ", selected.Select(p => $"\"{p}\""))}";
+
+                if (terminals.Count > 0)
+                    state += $"; card reader{(terminals.Count > 1 ? "s" : "")}: " +
+                        string.Join(", ", terminals.Select(t => $"\"{t.Name}\" ({t.Describe()})"));
 
                 if (state != lastReportedState)
                 {
@@ -152,6 +188,153 @@ public static class Program
                 Log($"  could not report the failure: {reportFailure.Message}");
             }
         }
+    }
+
+    private static async Task RunCardPaymentsAsync(ApiClient api, AgentConfig config, CancellationToken ct)
+    {
+        string? lastError = null;
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                if (_cardTerminalCount > 0 && await api.NextCardPaymentAsync(ct) is { } payment)
+                {
+                    lastError = null;
+                    await ChargeAsync(api, config, payment, ct);
+                    continue;
+                }
+
+                lastError = null;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                // The print loop already reports the connection going down; only say
+                // something here when the card side fails on its own.
+                if (ex.Message != lastError)
+                {
+                    Log($"card payments: {ex.Message}");
+                    lastError = ex.Message;
+                }
+            }
+
+            try
+            {
+                // Short on purpose: the cashier is standing at the till waiting for the
+                // amount to appear on the reader.
+                await Task.Delay(config.CardPollIntervalMs, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private static async Task ChargeAsync(ApiClient api, AgentConfig config, CardPaymentRequest payment, CancellationToken ct)
+    {
+        var timeout = TimeSpan.FromSeconds(payment.TimeoutSeconds > 0 ? payment.TimeoutSeconds : config.CardPaymentTimeoutSeconds);
+        Log($"Card payment #{payment.Id} — {payment.Amount:N0} rials to \"{payment.Terminal.Name}\" ({payment.Terminal.Describe()})");
+
+        var result = await CardTerminal.ChargeAsync(payment.Terminal, payment.Amount, payment.Id, timeout, ct);
+
+        Log(result.Outcome switch
+        {
+            CardChargeOutcome.Approved => $"Card payment #{payment.Id} approved",
+            _ => $"Card payment #{payment.Id} {result.Outcome.ToString().ToLowerInvariant()}: {result.Error}",
+        });
+
+        if (result.RawResponse is not null && result.Outcome != CardChargeOutcome.Approved)
+            Log($"  reader answered: {result.RawResponse}");
+
+        // An approved charge that never reaches the panel leaves a customer who has paid and a
+        // cashier who thinks they have not. Worth a few tries before giving up.
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await api.CompleteCardPaymentAsync(payment.Id, result, ct);
+                return;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && attempt < 6)
+            {
+                Log($"  could not report card payment #{payment.Id} (try {attempt}): {ex.Message}");
+                await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                Log($"  gave up reporting card payment #{payment.Id}: {ex.Message}. Outcome was {result.Outcome}.");
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// --test-card 192.168.1.50[:1024] 10000   or   --test-card COM3[@115200] 10000
+    ///
+    /// Talks to the reader directly, no panel involved: the first thing to try on site when
+    /// the panel says the reader does not answer.
+    /// </summary>
+    private static async Task<int> TestCardAsync(string[] rest)
+    {
+        if (rest.Length < 2 || !long.TryParse(rest[1], out var amount) || amount <= 0)
+        {
+            Console.WriteLine("Usage: BashPrinterAgent.exe --test-card <ip[:port] | COMn[@baud]> <amount in rials>");
+            return 2;
+        }
+
+        var target = rest[0];
+        CardTerminalSettings terminal;
+
+        if (target.StartsWith("COM", StringComparison.OrdinalIgnoreCase))
+        {
+            var parts = target.Split('@');
+            terminal = new CardTerminalSettings(0, "test", "behpardakht", "serial", null, null, parts[0],
+                parts.Length > 1 && int.TryParse(parts[1], out var baud) ? baud : null);
+        }
+        else
+        {
+            var parts = target.Split(':');
+            terminal = new CardTerminalSettings(0, "test", "behpardakht", "lan", parts[0],
+                parts.Length > 1 && int.TryParse(parts[1], out var port) ? port : null, null, null);
+        }
+
+        Log($"Sending {amount:N0} rials to {terminal.Describe()} — complete it on the reader…");
+        var result = await CardTerminal.ChargeAsync(terminal, amount, 0, TimeSpan.FromSeconds(120), CancellationToken.None);
+
+        Log($"Outcome: {result.Outcome}");
+        if (result.ResponseCode is not null) Log($"Response code: {result.ResponseCode}");
+        if (result.Amount is not null) Log($"Amount: {result.Amount:N0}");
+        if (result.Error is not null) Log($"Error: {result.Error}");
+        if (result.RawResponse is not null) Log($"Raw: {result.RawResponse}");
+
+        return result.Outcome == CardChargeOutcome.Approved ? 0 : 1;
+    }
+
+    /// <summary>Checks the frame encoder against a known vector. Needs no device.</summary>
+    private static int SelfTest()
+    {
+        var crcOk = BehpardakhtPacket.Crc16Arc("123456789"u8.ToArray()) == 0xBB3D;
+        var frame = Convert.ToHexString(BehpardakhtPacket.BuildSale(120000, 7));
+        const string expected = "30303137B003120000B10107A20101A404353236338CF9";
+        var frameOk = frame == expected;
+
+        // A made-up approval for the same amount: status "00", amount 120000.
+        var body = new byte[] { 0xC0, 0x02, 0x30, 0x30, 0xB0, 0x03, 0x12, 0x00, 0x00 };
+        var crc = BehpardakhtPacket.Crc16Arc(body);
+        var answer = "0009"u8.ToArray().Concat(body).Append((byte)(crc & 0xFF)).Append((byte)(crc >> 8)).ToArray();
+        var parsed = BehpardakhtPacket.Parse(answer);
+        var parseOk = parsed is { Status: 0, Amount: 120000, CrcOk: true };
+
+        Console.WriteLine($"crc16/arc   {(crcOk ? "ok" : "FAIL")}");
+        Console.WriteLine($"sale frame  {(frameOk ? "ok" : $"FAIL {frame}")}");
+        Console.WriteLine($"parse       {(parseOk ? "ok" : $"FAIL {parsed}")}");
+
+        return crcOk && frameOk && parseOk ? 0 : 1;
     }
 
     private static void Log(string message) =>

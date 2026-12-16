@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
+using BashPrinterAgent.CardTerminals;
 
 namespace BashPrinterAgent;
 
@@ -19,7 +20,15 @@ public sealed record HeartbeatResult(
     [property: JsonPropertyName("selected_printer")] string? SelectedPrinter,
     [property: JsonPropertyName("selected_printers")] List<string>? SelectedPrinters,
     [property: JsonPropertyName("poll_interval_ms")] int PollIntervalMs,
-    [property: JsonPropertyName("receipt_width_dots")] int ReceiptWidthDots);
+    [property: JsonPropertyName("receipt_width_dots")] int ReceiptWidthDots,
+    [property: JsonPropertyName("card_terminals")] List<CardTerminalSettings>? CardTerminals);
+
+/// <summary>An amount a cashier sent to one of this PC's card readers.</summary>
+public sealed record CardPaymentRequest(
+    [property: JsonPropertyName("id")] long Id,
+    [property: JsonPropertyName("amount")] long Amount,
+    [property: JsonPropertyName("timeout_seconds")] int TimeoutSeconds,
+    [property: JsonPropertyName("terminal")] CardTerminalSettings Terminal);
 
 /// <summary>
 /// The only way this program talks to the outside world: outbound HTTPS, nothing listening.
@@ -43,13 +52,18 @@ public sealed class ApiClient : IDisposable
     /// Announce the machine and its printers, and learn which one receipts go to. This is
     /// also what keeps the connection light in the POS lit.
     /// </summary>
-    public async Task<HeartbeatResult?> HeartbeatAsync(IReadOnlyList<string> printers, CancellationToken ct)
+    public async Task<HeartbeatResult?> HeartbeatAsync(
+        IReadOnlyList<string> printers,
+        IReadOnlyList<string> serialPorts,
+        CancellationToken ct)
     {
         var response = await _http.PostAsJsonAsync("api/v1/print-agent/heartbeat", new
         {
             machine_name = Environment.MachineName,
             app_version = Program.Version,
             printers,
+            // So the panel can offer the COM port a USB card reader shows up as.
+            serial_ports = serialPorts,
         }, ct);
 
         response.EnsureSuccessStatusCode();
@@ -86,6 +100,42 @@ public sealed class ApiClient : IDisposable
         var response = await _http.PostAsJsonAsync(
             $"api/v1/print-agent/jobs/{jobId}/complete",
             new { ok, error },
+            ct);
+
+        response.EnsureSuccessStatusCode();
+    }
+
+    /// <summary>Claims the next amount to put on a card reader, or null when none is waiting.</summary>
+    public async Task<CardPaymentRequest?> NextCardPaymentAsync(CancellationToken ct)
+    {
+        var response = await _http.GetAsync("api/v1/print-agent/card-payments/next", ct);
+
+        if (response.StatusCode == HttpStatusCode.NoContent)
+            return null;
+
+        response.EnsureSuccessStatusCode();
+
+        var envelope = await response.Content.ReadFromJsonAsync<Envelope<CardPaymentRequest>>(cancellationToken: ct);
+        return envelope?.Data;
+    }
+
+    public async Task CompleteCardPaymentAsync(long paymentId, CardChargeResult result, CancellationToken ct)
+    {
+        var response = await _http.PostAsJsonAsync(
+            $"api/v1/print-agent/card-payments/{paymentId}/complete",
+            new
+            {
+                status = result.Outcome switch
+                {
+                    CardChargeOutcome.Approved => "approved",
+                    CardChargeOutcome.Declined => "declined",
+                    _ => "failed",
+                },
+                response_code = result.ResponseCode,
+                amount = result.Amount,
+                raw_response = result.RawResponse,
+                error = result.Error,
+            },
             ct);
 
         response.EnsureSuccessStatusCode();

@@ -26,6 +26,17 @@ public sealed class AgentConfig
     [JsonPropertyName("pollIntervalMs")]
     public int PollIntervalMs { get; set; } = 3000;
 
+    /// <summary>
+    /// How often to ask whether a cashier has sent an amount to a card reader. Only polled
+    /// while the panel has a reader assigned to this PC.
+    /// </summary>
+    [JsonPropertyName("cardPollIntervalMs")]
+    public int CardPollIntervalMs { get; set; } = 1000;
+
+    /// <summary>Fallback for how long to wait on the customer; the server normally sends its own.</summary>
+    [JsonPropertyName("cardPaymentTimeoutSeconds")]
+    public int CardPaymentTimeoutSeconds { get; set; } = 120;
+
     public static string ConfigPath =>
         Path.Combine(AppContext.BaseDirectory, "appsettings.json");
 
@@ -52,6 +63,8 @@ public sealed class AgentConfig
 
         if (config.PrinterDpi <= 0) config.PrinterDpi = 203;
         if (config.PollIntervalMs < 500) config.PollIntervalMs = 500;
+        if (config.CardPollIntervalMs < 300) config.CardPollIntervalMs = 300;
+        if (config.CardPaymentTimeoutSeconds < 15) config.CardPaymentTimeoutSeconds = 120;
 
         return config;
     }
