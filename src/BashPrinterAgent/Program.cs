@@ -73,52 +73,52 @@ public static class Program
         Log("Ctrl+C to stop.");
 
         using var api = new ApiClient(config);
+        var push = new PushClient(api, Log);
 
         // Two loops, not one: a card payment waits up to a couple of minutes for the customer,
-        // and the kitchen ticket for the next order must not wait behind it.
+        // and the kitchen ticket for the next order must not wait behind it. The push socket is
+        // a third that only wakes the other two.
         await Task.WhenAll(
-            RunAsync(api, config, cancellation.Token),
-            RunCardPaymentsAsync(api, config, cancellation.Token));
+            RunAsync(api, config, push, cancellation.Token),
+            RunCardPaymentsAsync(api, config, push, cancellation.Token),
+            push.RunAsync(cancellation.Token));
 
         Log("Stopped.");
         return 0;
     }
 
-    private static async Task RunAsync(ApiClient api, AgentConfig config, CancellationToken ct)
+    private static async Task RunAsync(ApiClient api, AgentConfig config, PushClient push, CancellationToken ct)
     {
         var pollInterval = config.PollIntervalMs;
         string? lastReportedState = null;
+        var sinceBeat = System.Diagnostics.Stopwatch.StartNew();
+        var beaten = false;
 
         while (!ct.IsCancellationRequested)
         {
+            // With push up, the server says when a receipt is waiting, so this loop only needs to
+            // run often enough to stay "online" in the panel and to catch a lost message.
+            var interval = CurrentInterval(push, pollInterval);
+
             try
             {
-                var printers = ReceiptPrinter.InstalledPrinters();
-                var beat = await api.HeartbeatAsync(printers, CardTerminal.SerialPorts(), ct);
-
-                if (beat is not null && beat.PollIntervalMs >= 500)
-                    pollInterval = beat.PollIntervalMs;
-
-                var terminals = beat?.CardTerminals ?? new List<CardTerminalSettings>();
-                _cardTerminalCount = terminals.Count;
-
-                // Only speak when something changes. A line every three seconds turns the
-                // window into noise nobody reads, which is where real errors go to hide.
-                // One PC can drive several printers (till + kitchen); older servers send one name.
-                var selected = beat?.SelectedPrinters
-                    ?? (beat?.SelectedPrinter is null ? new List<string>() : new List<string> { beat.SelectedPrinter });
-                var state = selected.Count == 0
-                    ? "connected — no printer on this PC is assigned in the panel yet"
-                    : $"connected — printing to {string.Join(", ", selected.Select(p => $"\"{p}\""))}";
-
-                if (terminals.Count > 0)
-                    state += $"; card reader{(terminals.Count > 1 ? "s" : "")}: " +
-                        string.Join(", ", terminals.Select(t => $"\"{t.Name}\" ({t.Describe()})"));
-
-                if (state != lastReportedState)
+                // A nudge only means "a receipt is waiting": the heartbeat keeps its own pace.
+                if (!beaten || sinceBeat.ElapsedMilliseconds >= interval - 250)
                 {
-                    Log(state);
-                    lastReportedState = state;
+                    var beat = await api.HeartbeatAsync(ReceiptPrinter.InstalledPrinters(), CardTerminal.SerialPorts(), ct);
+                    beaten = true;
+                    sinceBeat.Restart();
+
+                    if (beat is not null && beat.PollIntervalMs >= 500)
+                        pollInterval = beat.PollIntervalMs;
+
+                    push.Configure(beat?.Push);
+                    var readersBefore = _cardTerminalCount;
+                    ReportState(beat, ref lastReportedState);
+
+                    // A reader just assigned should be asked about now, not a slow poll from now.
+                    if (_cardTerminalCount != readersBefore)
+                        push.CardPayments.Set();
                 }
 
                 // Drain the queue before sleeping: one order sends a job to each printer on this
@@ -142,12 +142,43 @@ public static class Program
 
             try
             {
-                await Task.Delay(pollInterval, ct);
+                await push.Jobs.WaitAsync(TimeSpan.FromMilliseconds(CurrentInterval(push, pollInterval)), ct);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
+        }
+    }
+
+    /// <summary>The slow, server-chosen pace while push is connected; the usual one otherwise.</summary>
+    private static int CurrentInterval(PushClient push, int pollInterval) =>
+        push.IsConnected && push.Settings is { PollIntervalMs: >= 1000 } settings
+            ? settings.PollIntervalMs
+            : pollInterval;
+
+    private static void ReportState(HeartbeatResult? beat, ref string? lastReportedState)
+    {
+        var terminals = beat?.CardTerminals ?? new List<CardTerminalSettings>();
+        _cardTerminalCount = terminals.Count;
+
+        // Only speak when something changes. A line every three seconds turns the
+        // window into noise nobody reads, which is where real errors go to hide.
+        // One PC can drive several printers (till + kitchen); older servers send one name.
+        var selected = beat?.SelectedPrinters
+            ?? (beat?.SelectedPrinter is null ? new List<string>() : new List<string> { beat.SelectedPrinter });
+        var state = selected.Count == 0
+            ? "connected — no printer on this PC is assigned in the panel yet"
+            : $"connected — printing to {string.Join(", ", selected.Select(p => $"\"{p}\""))}";
+
+        if (terminals.Count > 0)
+            state += $"; card reader{(terminals.Count > 1 ? "s" : "")}: " +
+                string.Join(", ", terminals.Select(t => $"\"{t.Name}\" ({t.Describe()})"));
+
+        if (state != lastReportedState)
+        {
+            Log(state);
+            lastReportedState = state;
         }
     }
 
@@ -190,15 +221,18 @@ public static class Program
         }
     }
 
-    private static async Task RunCardPaymentsAsync(ApiClient api, AgentConfig config, CancellationToken ct)
+    private static async Task RunCardPaymentsAsync(ApiClient api, AgentConfig config, PushClient push, CancellationToken ct)
     {
         string? lastError = null;
+        var woken = false;
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                if (_cardTerminalCount > 0 && await api.NextCardPaymentAsync(ct) is { } payment)
+                // Woken means the server (or a change of reader) says to look now: ask even if the
+                // last heartbeat has not told us about the reader yet.
+                if ((_cardTerminalCount > 0 || woken) && await api.NextCardPaymentAsync(ct) is { } payment)
                 {
                     lastError = null;
                     await ChargeAsync(api, config, payment, ct);
@@ -224,9 +258,14 @@ public static class Program
 
             try
             {
-                // Short on purpose: the cashier is standing at the till waiting for the
-                // amount to appear on the reader.
-                await Task.Delay(config.CardPollIntervalMs, ct);
+                // Short on purpose without push: the cashier is standing at the till waiting
+                // for the amount to appear on the reader. With push the server wakes this loop
+                // at once, and the slow poll only catches a message that got lost.
+                var delay = push.IsConnected && push.Settings is { CardPollIntervalMs: >= 1000 } settings
+                    ? settings.CardPollIntervalMs
+                    : config.CardPollIntervalMs;
+
+                woken = await push.CardPayments.WaitAsync(TimeSpan.FromMilliseconds(delay), ct);
             }
             catch (OperationCanceledException)
             {

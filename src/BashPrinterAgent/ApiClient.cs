@@ -21,7 +21,8 @@ public sealed record HeartbeatResult(
     [property: JsonPropertyName("selected_printers")] List<string>? SelectedPrinters,
     [property: JsonPropertyName("poll_interval_ms")] int PollIntervalMs,
     [property: JsonPropertyName("receipt_width_dots")] int ReceiptWidthDots,
-    [property: JsonPropertyName("card_terminals")] List<CardTerminalSettings>? CardTerminals);
+    [property: JsonPropertyName("card_terminals")] List<CardTerminalSettings>? CardTerminals,
+    [property: JsonPropertyName("push")] PushSettings? Push);
 
 /// <summary>An amount a cashier sent to one of this PC's card readers.</summary>
 public sealed record CardPaymentRequest(
@@ -31,8 +32,9 @@ public sealed record CardPaymentRequest(
     [property: JsonPropertyName("terminal")] CardTerminalSettings Terminal);
 
 /// <summary>
-/// The only way this program talks to the outside world: outbound HTTPS, nothing listening.
-/// A till on a shop network has no port to forward and no certificate to manage that way.
+/// How this program talks to the outside world: outbound HTTPS, nothing listening. (The push
+/// socket in PushClient is outbound too.) A till on a shop network has no port to forward and
+/// no certificate to manage that way.
 /// </summary>
 public sealed class ApiClient : IDisposable
 {
@@ -139,6 +141,22 @@ public sealed class ApiClient : IDisposable
             ct);
 
         response.EnsureSuccessStatusCode();
+    }
+
+    private sealed record PushAuth([property: JsonPropertyName("auth")] string? Auth);
+
+    /// <summary>The server's signature that lets this websocket join this PC's own channel.</summary>
+    public async Task<string> AuthorizePushAsync(string socketId, string channel, CancellationToken ct)
+    {
+        var response = await _http.PostAsJsonAsync(
+            "api/v1/print-agent/push/auth",
+            new { socket_id = socketId, channel_name = channel },
+            ct);
+
+        response.EnsureSuccessStatusCode();
+
+        var body = await response.Content.ReadFromJsonAsync<PushAuth>(cancellationToken: ct);
+        return body?.Auth ?? throw new InvalidOperationException("the server sent no channel signature");
     }
 
     public void Dispose() => _http.Dispose();
